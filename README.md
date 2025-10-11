@@ -72,5 +72,5 @@ Download the polished product image!
 
 ## 👩‍💻 Author
 https://github.com/rishitvithal
-**Rishita Kulkarni**  
+Rishita Kulkarni
 kulkarnirishita2703@gmail.com
