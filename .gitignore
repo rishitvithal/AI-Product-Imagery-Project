@@ -1,0 +1,19 @@
+# Ignore virtual environment
+venv/
+.env
+
+# Node modules
+node_modules/
+
+# Output folders
+__pycache__/
+outputs/
+
+# OS and IDE junk
+.DS_Store
+*.log
+
+# Python cache
+*.pyc
+*.pyo
+*.pyd

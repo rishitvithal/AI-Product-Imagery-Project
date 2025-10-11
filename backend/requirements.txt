@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+pytube
+moviepy
+pillow
+google-generativeai
+opencv-python
+requests
