@@ -39,9 +39,9 @@ AI Product Imagery is a full-stack application that automatically enhances produ
 
 | UI Page         | Screenshot                                 |
 | --------------- | ------------------------------------------ |
-| Home Page       | ![Home](./assets/screenshots/home.png)     |
-| Upload Page     | ![Upload](./assets/screenshots/upload.png) |
-| Enhanced Output | ![Result](./assets/screenshots/result.png) |
+| Home Page       | ![Best Frame](./assets/screenshots/best_frame.png)     |
+| Upload Page     | ![Segmented Image](./assets/screenshots/segmented_image.png) |
+| Enhanced Output | ![Enhanced Image](./assets/screenshots/enhanced_image.png) |
 
 ---
 
