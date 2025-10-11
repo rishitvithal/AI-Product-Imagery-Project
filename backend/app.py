@@ -1,4 +1,3 @@
-
 import os
 import json
 import base64
@@ -25,55 +24,46 @@ import numpy as np
 import cv2
 import io
 import random
-import requests  # <-- for REST path to image-gen model
+import requests 
 
 try:
     from rembg import new_session
-    REMBG_SESSION = new_session("isnet-general-use")  # higher quality, safer on dark objects
+    REMBG_SESSION = new_session("isnet-general-use")  
 except Exception:
     REMBG_SESSION = None
 
-
-# ---------- Logging ----------
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("app")
 
 DEBUG_SELECT = bool(int(os.getenv("DEBUG_SELECT", "0")))
 
-# ---------- Env ----------
 load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if not GEMINI_API_KEY:
     raise ValueError("⚠️ GEMINI_API_KEY not found in .env")
 
-# Use stable v1 API (avoids v1beta model 404s)
 genai.configure(api_key=GEMINI_API_KEY)
 
-# Optional env knobs
-PREFERRED_GEMINI = os.getenv("GEMINI_MODEL")  # e.g. "gemini-1.5-flash-001"
+PREFERRED_GEMINI = os.getenv("GEMINI_MODEL")  
 DISABLE_GEMINI = bool(int(os.getenv("DISABLE_GEMINI", "0")))
-USE_GEMINI_NANO_BANANA = bool(int(os.getenv("USE_GEMINI_NANO_BANANA", "1")))  # enhancement on/off
+USE_GEMINI_NANO_BANANA = bool(int(os.getenv("USE_GEMINI_NANO_BANANA", "1")))  
 
 FALLBACK_CANDIDATES = [
     "gemini-1.5-flash",
     "gemini-1.5-flash-001",
     "gemini-1.5-flash-latest",
     "gemini-1.5-flash-8b",
-    "gemini-1.0-pro-vision-001",  # last resort
+    "gemini-1.0-pro-vision-001",  
 ]
 
-# Prefer models you actually have quota for.
-# Put 2.0 image-gen (preview) first since your project shows quota for it.
 IMAGE_MODEL_CANDIDATES = [
     os.getenv("GEMINI_IMAGE_MODEL") or "",
-    "gemini-2.0-flash-preview-image-generation",  # you have quota for this per your screenshot
-    "gemini-2.5-flash-image",                     # if/when you gain access
-    # "gemini-2.5-flash-image-preview",           # uncomment if you explicitly gain preview access
+    "gemini-2.0-flash-preview-image-generation", 
+    "gemini-2.5-flash-image",                     
 ]
 
 
 def _resolve_gemini_model() -> str:
-    """Pick a text+vision model that supports generateContent, preferring Flash variants."""
     candidates = [PREFERRED_GEMINI] if PREFERRED_GEMINI else []
     candidates += [m for m in FALLBACK_CANDIDATES if m not in candidates]
     try:
@@ -112,16 +102,15 @@ def _resolve_gemini_image_model() -> str:
             if c and c in supported:
                 logger.info("Using Gemini IMAGE model: %s", c)
                 return c
-        # fallback to first non-empty candidate
+
         for c in IMAGE_MODEL_CANDIDATES:
             if c:
                 logger.warning("Falling back to image model candidate: %s", c)
                 return c
     except Exception as e:
         logger.warning("Could not list image models (%s). Falling back.", e)
-        # safest default for your current quota:
         return "gemini-2.0-flash-preview-image-generation"
-    # safety net:
+    
     return "gemini-2.0-flash-preview-image-generation"
 
 
@@ -134,15 +123,12 @@ def _gemini_model() -> genai.GenerativeModel:
 def _gemini_image_model() -> genai.GenerativeModel:
     return genai.GenerativeModel(RESOLVED_GEMINI_IMAGE_MODEL)
 
-
-# ---------- FastAPI ----------
 app = FastAPI(title="AI Product Imagery Backend")
 
 OUTPUT_DIR = os.getenv("OUTPUT_DIR", "outputs")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 app.mount("/images", StaticFiles(directory=OUTPUT_DIR), name="images")
 
-# CORS (optional)
 try:
     from fastapi.middleware.cors import CORSMiddleware
     app.add_middleware(
@@ -153,7 +139,6 @@ try:
 except Exception:
     pass
 
-# Request logging middleware
 from time import perf_counter
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
@@ -163,12 +148,10 @@ async def log_requests(request: Request, call_next):
     logger.info("✅ %s %s -> %s (%.1f ms)", request.method, request.url.path, resp.status_code, (perf_counter()-t0)*1000)
     return resp
 
-
-# ---------- Models ----------
 class VideoInput(BaseModel):
     youtube_url: str
-    frame_interval: int | None = 3      # seconds between raw sampling (we densify to 1s internally)
-    num_enhanced: int | None = 3        # how many enhanced images to produce
+    frame_interval: int | None = 3     
+    num_enhanced: int | None = 3        
     keep_candidates: int | None = 24    # how many high-score frames to consider
 
 
@@ -189,8 +172,6 @@ def _unique_prefix() -> str:
     import uuid
     return uuid.uuid4().hex[:8]
 
-
-# ---------- Download & Frames (hardened) ----------
 def download_youtube_video(youtube_url: str) -> str:
     """
     Robustly downloads a YouTube video and returns the .mp4 path.
@@ -274,7 +255,6 @@ def extract_frames(video_path: str, interval: int = 1) -> List[str]:
     return frames
 
 
-# ---------- Deterministic frame scoring ----------
 def _exposure_score(gray: np.ndarray) -> float:
     hist = cv2.calcHist([gray],[0],None,[256],[0,256]).ravel()
     total = hist.sum() + 1e-6
@@ -387,7 +367,6 @@ def compute_frame_scores(frames: List[str]) -> list[tuple[int, str, float]]:
     return scored
 
 
-# ---------- Candidate filtering (uses scoring + temporal spacing) ----------
 def filter_stable_sharp_frames(frames: List[str], keep: int = 24, resize_w: int = 640) -> List[str]:
     if not frames:
         return []
@@ -417,8 +396,6 @@ def filter_stable_sharp_frames(frames: List[str], keep: int = 24, resize_w: int 
     picked.sort(key=lambda x: x[0])
     return [p for _, p in picked]
 
-
-# ---------- Gemini selection (tiebreaker; Flash via resolver) ----------
 def _make_center_crop_jpeg(path: str, out_w=512, out_h=512) -> bytes:
     im = Image.open(path).convert("RGB")
     w, h = im.size
@@ -489,14 +466,12 @@ def choose_best_frame_with_gemini(frames: List[str], max_images: int = 12) -> tu
         logger.warning("Gemini selection failed (%s). Falling back to numeric top-1.", e)
         best_idx = top[0][0]
 
-    # map idx -> path
     path_by_idx = {i: p for i, p, _ in scored}
     if best_idx not in path_by_idx:
         best_idx = top[0][0]
     return path_by_idx[best_idx], best_idx
 
 
-# ---------- Segmentation ----------
 def _tight_crop_rgba(img_rgba: Image.Image, pad: int = 12) -> Image.Image:
     """Crop to minimal box containing non-zero alpha, with padding."""
     a = np.array(img_rgba.split()[-1])
@@ -570,7 +545,7 @@ def segment_product_image(image_path: str, method: str = "rembg", crop: bool = T
             logger.warning("YOLOv8 segmentation failed (%s); falling back to rembg.", e)
 
     if out_rgba is None:
-        # --- dual-pass rembg + cleanup ---
+        
         base_mask_bytes = remove(
             data,
             only_mask=True,
@@ -745,7 +720,6 @@ def enhance_image(image_path: str, num_outputs: int = 3) -> List[str]:
     return out_paths
 
 
-# ---------- Gemini (Nano Banana) Enhancement ----------
 def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
@@ -936,7 +910,7 @@ def enhance_image_with_gemini(segmented_png_path: str, num_outputs: int = 3) -> 
 
         return out_paths
 
-    # --- SDK path for 2.5 image models (if/when you get access) ---
+
     model = _gemini_image_model()
     for i, prompt in enumerate(prompts, start=1):
         try:
