@@ -35,13 +35,14 @@ AI Product Imagery is a full-stack application that automatically enhances produ
 
 ## 📸 Screenshots
 
-> Add your screenshots in the `/assets/screenshots/` folder and link them below.
-
 | UI Page         | Screenshot                                 |
 | --------------- | ------------------------------------------ |
 | Best Frame       | ![Best Frame](./assets/screenshots/best_frame.png)     |
 | Segmented Image     | ![Segmented Image](./assets/screenshots/segmented_image.png) |
 | Enhanced Image | ![Enhanced Image](./assets/screenshots/enhanced_image.png) |
+| Best Mutiple Frames | ![Best Multiple Frames](./assets/screenshots/best_multiple_frames.png) |
+| Segmented Mutiple Frames | ![Segmented Multiple Images](./assets/screenshots/segmented_multiple_images.png) |
+| Enhanced Mutiple Images | ![Enhanced Multiple Images](./assets/screenshots/enhanced_multiple_images.png) |
 
 ---
 
@@ -49,13 +50,15 @@ AI Product Imagery is a full-stack application that automatically enhances produ
 
 ### 1️⃣ Clone the repo
 ```bash
-git clone https://github.com/<your-username>/AI-Product-Imagery.git
+git clone https://github.com/rishitvithal/AI-Product-Imagery.git
 cd AI-Product-Imagery
 
 ### Backend Setup
 cd backend
+python -m venv venv
+venv/Scripts/activate
 pip install -r requirements.txt
-uvicorn main:app --reload
+uvicorn app:app --reload --port 8000
 
 ### Frontend Setup
 cd ../frontend
@@ -68,7 +71,6 @@ Upload product image
 AI analyzes lighting, edges, and background 
 System enhances image
 Download the polished product image!
-
 
 ## 👩‍💻 Author
 https://github.com/rishitvithal
