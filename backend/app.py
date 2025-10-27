@@ -24,19 +24,23 @@ import numpy as np
 import cv2
 import io
 import random
-import requests 
+import requests
+from urllib.parse import urlparse
+from time import perf_counter
 
 try:
     from rembg import new_session
-    REMBG_SESSION = new_session("isnet-general-use")  
+    REMBG_SESSION = new_session("isnet-general-use")
 except Exception:
     REMBG_SESSION = None
 
+# ---------- Logging ----------
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("app")
 
 DEBUG_SELECT = bool(int(os.getenv("DEBUG_SELECT", "0")))
 
+# ---------- Env / Gemini ----------
 load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if not GEMINI_API_KEY:
@@ -44,22 +48,22 @@ if not GEMINI_API_KEY:
 
 genai.configure(api_key=GEMINI_API_KEY)
 
-PREFERRED_GEMINI = os.getenv("GEMINI_MODEL")  
+PREFERRED_GEMINI = os.getenv("GEMINI_MODEL")
 DISABLE_GEMINI = bool(int(os.getenv("DISABLE_GEMINI", "0")))
-USE_GEMINI_NANO_BANANA = bool(int(os.getenv("USE_GEMINI_NANO_BANANA", "1")))  
+USE_GEMINI_NANO_BANANA = bool(int(os.getenv("USE_GEMINI_NANO_BANANA", "1")))  # enhancement toggle
 
 FALLBACK_CANDIDATES = [
     "gemini-1.5-flash",
     "gemini-1.5-flash-001",
     "gemini-1.5-flash-latest",
     "gemini-1.5-flash-8b",
-    "gemini-1.0-pro-vision-001",  
+    "gemini-1.0-pro-vision-001",
 ]
 
 IMAGE_MODEL_CANDIDATES = [
     os.getenv("GEMINI_IMAGE_MODEL") or "",
-    "gemini-2.0-flash-preview-image-generation", 
-    "gemini-2.5-flash-image",                     
+    "gemini-2.0-flash-preview-image-generation",
+    "gemini-2.5-flash-image",
 ]
 
 
@@ -89,7 +93,6 @@ def _resolve_gemini_model() -> str:
 
 
 def _resolve_gemini_image_model() -> str:
-    """Resolve the image generation/editing model."""
     try:
         listing = list(genai.list_models())
         supported = {
@@ -102,7 +105,6 @@ def _resolve_gemini_image_model() -> str:
             if c and c in supported:
                 logger.info("Using Gemini IMAGE model: %s", c)
                 return c
-
         for c in IMAGE_MODEL_CANDIDATES:
             if c:
                 logger.warning("Falling back to image model candidate: %s", c)
@@ -110,19 +112,22 @@ def _resolve_gemini_image_model() -> str:
     except Exception as e:
         logger.warning("Could not list image models (%s). Falling back.", e)
         return "gemini-2.0-flash-preview-image-generation"
-    
     return "gemini-2.0-flash-preview-image-generation"
 
 
 RESOLVED_GEMINI_MODEL = _resolve_gemini_model()
 RESOLVED_GEMINI_IMAGE_MODEL = _resolve_gemini_image_model()
 
+
 def _gemini_model() -> genai.GenerativeModel:
     return genai.GenerativeModel(RESOLVED_GEMINI_MODEL)
+
 
 def _gemini_image_model() -> genai.GenerativeModel:
     return genai.GenerativeModel(RESOLVED_GEMINI_IMAGE_MODEL)
 
+
+# ---------- FastAPI ----------
 app = FastAPI(title="AI Product Imagery Backend")
 
 OUTPUT_DIR = os.getenv("OUTPUT_DIR", "outputs")
@@ -139,7 +144,7 @@ try:
 except Exception:
     pass
 
-from time import perf_counter
+
 @app.middleware("http")
 async def log_requests(request: Request, call_next):
     t0 = perf_counter()
@@ -148,11 +153,13 @@ async def log_requests(request: Request, call_next):
     logger.info("✅ %s %s -> %s (%.1f ms)", request.method, request.url.path, resp.status_code, (perf_counter()-t0)*1000)
     return resp
 
+
+# ---------- Models ----------
 class VideoInput(BaseModel):
     youtube_url: str
-    frame_interval: int | None = 3     
-    num_enhanced: int | None = 3        
-    keep_candidates: int | None = 24    # how many high-score frames to consider
+    frame_interval: int | None = 3
+    num_enhanced: int | None = 3
+    keep_candidates: int | None = 24
 
 
 # ---------- Utils ----------
@@ -160,49 +167,89 @@ def _read_image_bytes(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
 
+
 def _read_png_bytes(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
+
 
 def image_to_base64(image_path: str) -> str:
     with open(image_path, "rb") as f:
         return base64.b64encode(f.read()).decode("utf-8")
 
+
 def _unique_prefix() -> str:
     import uuid
     return uuid.uuid4().hex[:8]
 
+
+def _normalize_youtube_url(url: str) -> str:
+    """
+    Convert shorts/links to a canonical watch URL when possible.
+    e.g. https://youtube.com/shorts/<ID> -> https://www.youtube.com/watch?v=<ID>
+         https://youtu.be/<ID>          -> https://www.youtube.com/watch?v=<ID>
+    """
+    try:
+        u = urlparse(url)
+        host = (u.hostname or "").lower().replace("www.", "")
+        path = u.path or ""
+        if host == "youtu.be":
+            vid = path.strip("/").split("/")[0]
+            if vid:
+                return f"https://www.youtube.com/watch?v={vid}"
+        if "youtube.com" in host and path.startswith("/shorts/"):
+            parts = [p for p in path.split("/") if p]
+            vid = parts[1] if len(parts) > 1 else ""
+            if vid:
+                return f"https://www.youtube.com/watch?v={vid}"
+        return url
+    except Exception:
+        return url
+
+
 def download_youtube_video(youtube_url: str) -> str:
     """
-    Robustly downloads a YouTube video and returns the .mp4 path.
-    - resume partial downloads, chunked HTTP, retries/backoff
-    - fallback to 720p selector if primary fails
+    Robust download via yt-dlp.
+    - Normalize Shorts -> watch
+    - Retry/backoff, headers, optional cookies (YTDLP_COOKIES)
     """
+    youtube_url = _normalize_youtube_url(youtube_url)
+
     def _try_download(temp_dir: str, format_selector: str | None) -> str:
         target_template = os.path.join(temp_dir, "video.%(ext)s")
+        UA = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        )
         ydl_opts = {
-            "format": "bv*[ext=mp4][height<=1080][fps<=60]+ba[ext=m4a]/b[ext=mp4]/best",
+            "format": format_selector or "bv*+ba/b[ext=mp4]/best",
             "merge_output_format": "mp4",
             "outtmpl": target_template,
-            "retries": 15,
-            "fragment_retries": 15,
+            "retries": 20,
+            "fragment_retries": 20,
             "file_access_retries": 5,
             "continuedl": True,
             "concurrent_fragment_downloads": 1,
-            "http_chunk_size": 1 * 1024 * 1024,  # 1 MiB
+            "http_chunk_size": 1 * 1024 * 1024,
             "socket_timeout": 30,
-            "retry_sleep_functions": {
-                "http":     lambda n: min(2 ** n, 30),
-                "fragment": lambda n: min(2 ** n, 30),
-                "extractor":lambda n: min(2 ** n, 30),
-            },
             "noplaylist": True,
             "quiet": True,
             "nopart": False,
             "overwrites": True,
+            "geo_bypass": True,
+            "force_ipv4": True,
+            "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+            "http_headers": {
+                "User-Agent": UA,
+                "Accept": "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Sec-Fetch-Mode": "navigate",
+            },
         }
-        if format_selector:
-            ydl_opts["format"] = format_selector
+        cookiefile = os.getenv("YTDLP_COOKIES")
+        if cookiefile and os.path.exists(cookiefile):
+            ydl_opts["cookiefile"] = cookiefile
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([youtube_url])
@@ -214,7 +261,6 @@ def download_youtube_video(youtube_url: str) -> str:
                 raise ValueError("Video download failed (no files).")
             files.sort(key=lambda x: (x.endswith(".mp4"), len(x)), reverse=True)
             shutil.move(os.path.join(temp_dir, files[0]), mp4)
-
         if not os.path.exists(mp4):
             raise ValueError("Video download failed (no mp4).")
         return mp4
@@ -227,10 +273,7 @@ def download_youtube_video(youtube_url: str) -> str:
             logger.warning("Primary download failed: %s. Retrying with 720p fallback...", e1)
             time.sleep(2.0)
             try:
-                return _try_download(
-                    temp_dir,
-                    "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4]/best"
-                )
+                return _try_download(temp_dir, "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4]/best")
             except Exception as e2:
                 raise DownloadError(f"Primary and fallback downloads failed: {e1} | {e2}")
     except Exception:
@@ -238,9 +281,7 @@ def download_youtube_video(youtube_url: str) -> str:
 
 
 def extract_frames(video_path: str, interval: int = 1) -> List[str]:
-    """
-    Extract frames every `interval` seconds as JPEGs (quality=92).
-    """
+    """Extract frames every `interval` seconds as JPEGs (quality=92)."""
     frames: List[str] = []
     with VideoFileClip(video_path) as clip:
         duration = int(clip.duration) if clip.duration else 0
@@ -255,20 +296,22 @@ def extract_frames(video_path: str, interval: int = 1) -> List[str]:
     return frames
 
 
+# ---------- Frame scoring ----------
 def _exposure_score(gray: np.ndarray) -> float:
-    hist = cv2.calcHist([gray],[0],None,[256],[0,256]).ravel()
+    hist = cv2.calcHist([gray], [0], None, [256], [0, 256]).ravel()
     total = hist.sum() + 1e-6
     pct_dark = hist[:8].sum() / total
     pct_bright = hist[-8:].sum() / total
-    return float(1.0 - min(1.0, (pct_dark + pct_bright)))  # 1 good, 0 bad
+    return float(1.0 - min(1.0, (pct_dark + pct_bright)))
+
 
 def _contrast_score(gray: np.ndarray) -> float:
     lap = cv2.Laplacian(gray, cv2.CV_64F)
     v = lap.var()
-    return float(np.tanh(v / 500.0))  # 0..1
+    return float(np.tanh(v / 500.0))
+
 
 def _quick_saliency_mask(bgr: np.ndarray) -> np.ndarray:
-    # Try OpenCV spectral residual; fallback to gradient magnitude
     try:
         sal = cv2.saliency.StaticSaliencySpectralResidual_create()
         ok, salmap = sal.computeSaliency(bgr)
@@ -281,11 +324,12 @@ def _quick_saliency_mask(bgr: np.ndarray) -> np.ndarray:
         salmap = np.hypot(gx, gy)
         salmap = (salmap - salmap.min()) / (salmap.max() - salmap.min() + 1e-6)
     salmap = (salmap * 255).astype(np.uint8)
-    salmap = cv2.GaussianBlur(salmap, (0,0), 1.0)
+    salmap = cv2.GaussianBlur(salmap, (0, 0), 1.0)
     _, m = cv2.threshold(salmap, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7,7))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k, iterations=2)
     return m
+
 
 def _subject_size_center_score(mask: np.ndarray) -> float:
     H, W = mask.shape
@@ -294,22 +338,23 @@ def _subject_size_center_score(mask: np.ndarray) -> float:
         return 0.0
     ys, xs = np.where(mask > 127)
     cy, cx = ys.mean(), xs.mean()
-    dy = abs(cy - H/2) / (H/2)
-    dx = abs(cx - W/2) / (W/2)
+    dy = abs(cy - H / 2) / (H / 2)
+    dx = abs(cx - W / 2) / (W / 2)
     center_pen = np.clip(np.hypot(dx, dy), 0, 1)
     area_target = np.exp(-((area - 0.38) ** 2) / (2 * 0.12 ** 2))
     return float(area_target * (1.0 - center_pen))
 
+
 def _is_cut(prev_gray: np.ndarray, gray: np.ndarray, thr: float = 0.38) -> bool:
-    h1 = cv2.calcHist([prev_gray],[0],None,[64],[0,256])
-    h2 = cv2.calcHist([gray],[0],None,[64],[0,256])
+    h1 = cv2.calcHist([prev_gray], [0], None, [64], [0, 256])
+    h2 = cv2.calcHist([gray], [0], None, [64], [0, 256])
     corr = cv2.compareHist(h1, h2, cv2.HISTCMP_CORREL)
     return corr < thr
+
 
 def compute_frame_scores(frames: List[str]) -> list[tuple[int, str, float]]:
     scored: list[tuple[int, str, float]] = []
     prev_gray = None
-
     for i, path in enumerate(frames):
         bgr = cv2.imread(path)
         if bgr is None:
@@ -320,12 +365,9 @@ def compute_frame_scores(frames: List[str]) -> list[tuple[int, str, float]]:
             bgr = cv2.resize(bgr, (int(w * scale), int(h * scale)), cv2.INTER_AREA)
 
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-
-        # sharpness (0..1)
         sharp_raw = float(cv2.Laplacian(gray, cv2.CV_64F).var())
         sharp = float(np.tanh(sharp_raw / 400.0))
 
-        # motion (1 good, 0 bad) w/ cut handling
         if prev_gray is None or _is_cut(prev_gray, gray):
             motion_score = 1.0
             prev_gray = gray
@@ -341,7 +383,6 @@ def compute_frame_scores(frames: List[str]) -> list[tuple[int, str, float]]:
         mask = _quick_saliency_mask(bgr)
         subject_score = _subject_size_center_score(mask)
 
-        # border/text penalty
         edge = cv2.Canny(gray, 80, 160)
         border_band = np.zeros_like(edge, dtype=bool)
         bw = max(4, int(0.02 * edge.shape[1]))
@@ -357,7 +398,6 @@ def compute_frame_scores(frames: List[str]) -> list[tuple[int, str, float]]:
                  0.18 * subject_score +
                  0.17 * exp_score +
                  0.15 * cont_score) - border_pen
-
         scored.append((i, path, float(score)))
 
     if DEBUG_SELECT:
@@ -396,6 +436,7 @@ def filter_stable_sharp_frames(frames: List[str], keep: int = 24, resize_w: int 
     picked.sort(key=lambda x: x[0])
     return [p for _, p in picked]
 
+
 def _make_center_crop_jpeg(path: str, out_w=512, out_h=512) -> bytes:
     im = Image.open(path).convert("RGB")
     w, h = im.size
@@ -407,15 +448,10 @@ def _make_center_crop_jpeg(path: str, out_w=512, out_h=512) -> bytes:
     im.save(buf, format="JPEG", quality=88, optimize=True)
     return buf.getvalue()
 
+
 def choose_best_frame_with_gemini(frames: List[str], max_images: int = 12) -> tuple[str, int]:
-    """
-    Returns (best_frame_path, best_index_in_original_frames).
-    Deterministic scoring ranks top-N; Gemini-Flash breaks ties using scores + center crops.
-    """
     if not frames:
         raise ValueError("No frames to evaluate.")
-
-    # Offline / CI toggle
     if DISABLE_GEMINI:
         scored = compute_frame_scores(frames)
         best_idx, best_path, _ = max(scored, key=lambda t: t[2])
@@ -429,13 +465,7 @@ def choose_best_frame_with_gemini(frames: List[str], max_images: int = 12) -> tu
 
     items = []
     for idx, path, s in top:
-        items.append({
-            "idx": int(idx),
-            "path": path,
-            "score": round(float(s), 4),
-            "jpeg": _make_center_crop_jpeg(path)
-        })
-
+        items.append({"idx": int(idx), "path": path, "score": round(float(s), 4), "jpeg": _make_center_crop_jpeg(path)})
     random.shuffle(items)
 
     system_prompt = (
@@ -472,36 +502,29 @@ def choose_best_frame_with_gemini(frames: List[str], max_images: int = 12) -> tu
     return path_by_idx[best_idx], best_idx
 
 
+# ---------- Segmentation ----------
 def _tight_crop_rgba(img_rgba: Image.Image, pad: int = 12) -> Image.Image:
-    """Crop to minimal box containing non-zero alpha, with padding."""
     a = np.array(img_rgba.split()[-1])
     ys, xs = np.where(a > 0)
     if len(xs) == 0 or len(ys) == 0:
-        return img_rgba  # nothing to crop
-    x0, x1 = max(0, xs.min()-pad), min(a.shape[1], xs.max()+1+pad)
-    y0, y1 = max(0, ys.min()-pad), min(a.shape[0], ys.max()+1+pad)
+        return img_rgba
+    x0, x1 = max(0, xs.min() - pad), min(a.shape[1], xs.max() + 1 + pad)
+    y0, y1 = max(0, ys.min() - pad), min(a.shape[0], ys.max() + 1 + pad)
     return img_rgba.crop((x0, y0, x1, y1))
 
 
 def _yolov8_segment_to_rgba(bgr: np.ndarray) -> Image.Image:
-    """
-    Segment with YOLOv8-seg and return an RGBA PIL image.
-    Picks the largest, most-centered instance mask.
-    """
     try:
         from ultralytics import YOLO
     except Exception as e:
         raise RuntimeError(f"YOLOv8 not available: {e}")
-
     model = YOLO(os.getenv("YOLOV8_SEG_WEIGHTS", "yolov8m-seg.pt"))
     res = model.predict(bgr, imgsz=960, conf=0.35, max_det=10, verbose=False)
     if not res or not getattr(res[0], "masks", None):
         raise RuntimeError("YOLOv8 produced no masks")
-
     H, W = bgr.shape[:2]
     cx, cy = W / 2.0, H / 2.0
-
-    masks = res[0].masks.data.cpu().numpy()  # [N, H, W]
+    masks = res[0].masks.data.cpu().numpy()
     best_idx, best_score = -1, -1.0
     for i, m in enumerate(masks):
         m8 = (m > 0.5).astype(np.uint8) * 255
@@ -511,28 +534,20 @@ def _yolov8_segment_to_rgba(bgr: np.ndarray) -> Image.Image:
         area = xs.size
         mx, my = xs.mean(), ys.mean()
         dist = np.hypot(mx - cx, my - cy) + 1.0
-        score = area / dist  # larger + centered
+        score = area / dist
         if score > best_score:
             best_idx, best_score = i, score
-
     if best_idx < 0:
         raise RuntimeError("No valid YOLOv8 mask chosen")
-
     m8 = (masks[best_idx] > 0.5).astype(np.uint8) * 255
     m8 = cv2.GaussianBlur(m8, (0, 0), 1.3)
-
-    rgba = np.dstack([bgr[..., ::-1], m8])  # BGR->RGB and add alpha
+    rgba = np.dstack([bgr[..., ::-1], m8])  # BGR->RGB + alpha
     return Image.fromarray(rgba, "RGBA")
 
 
 def segment_product_image(image_path: str, method: str = "rembg", crop: bool = True) -> str:
-    """
-    Segment product with either 'rembg' (default) or 'yolov8'.
-    Always returns a transparent, tightly-cropped PNG.
-    """
     with open(image_path, "rb") as f:
         data = f.read()
-
     out_rgba: Image.Image | None = None
 
     if method.lower() == "yolov8":
@@ -545,22 +560,13 @@ def segment_product_image(image_path: str, method: str = "rembg", crop: bool = T
             logger.warning("YOLOv8 segmentation failed (%s); falling back to rembg.", e)
 
     if out_rgba is None:
-        
-        base_mask_bytes = remove(
-            data,
-            only_mask=True,
-            post_process_mask=True,
-            session=REMBG_SESSION
-        )
+        base_mask_bytes = remove(data, only_mask=True, post_process_mask=True, session=REMBG_SESSION)
         tuned_mask_bytes = remove(
-            data,
-            only_mask=True,
-            alpha_matting=True,
+            data, only_mask=True, alpha_matting=True,
             alpha_matting_foreground_threshold=210,
             alpha_matting_background_threshold=20,
             alpha_matting_erode_size=5,
-            post_process_mask=True,
-            session=REMBG_SESSION
+            post_process_mask=True, session=REMBG_SESSION
         )
 
         base_mask = Image.open(io.BytesIO(base_mask_bytes)).convert("L")
@@ -571,13 +577,13 @@ def segment_product_image(image_path: str, method: str = "rembg", crop: bool = T
         _, m_bin = cv2.threshold(m, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
         m_bin = cv2.morphologyEx(m_bin, cv2.MORPH_CLOSE, k, iterations=2)
-        m_bin = cv2.morphologyEx(m_bin, cv2.MORPH_OPEN,  k, iterations=1)
+        m_bin = cv2.morphologyEx(m_bin, cv2.MORPH_OPEN, k, iterations=1)
 
         num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(m_bin, connectivity=8)
         if num_labels > 1:
             H, W = m_bin.shape
             cx, cy = W / 2.0, H / 2.0
-            areas   = stats[1:, cv2.CC_STAT_AREA]
+            areas = stats[1:, cv2.CC_STAT_AREA]
             centers = centroids[1:, :]
             dists = np.hypot(centers[:, 0] - cx, centers[:, 1] - cy)
             scores = areas / (dists + 1.0)
@@ -588,7 +594,6 @@ def segment_product_image(image_path: str, method: str = "rembg", crop: bool = T
 
         keep_blur = cv2.GaussianBlur(keep, (0, 0), sigmaX=1.5, sigmaY=1.5)
 
-        # Fallback to GrabCut if implausibly tiny
         if (keep_blur.mean() / 255.0) < 0.02:
             img_bgr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
             if img_bgr is not None:
@@ -610,7 +615,6 @@ def segment_product_image(image_path: str, method: str = "rembg", crop: bool = T
         out.paste(rgba_src, mask=alpha)
         out_rgba = out
 
-    # Tight crop
     if crop and out_rgba is not None:
         out_rgba = _tight_crop_rgba(out_rgba, pad=12)
 
@@ -634,11 +638,11 @@ def _add_soft_shadow(fg: Image.Image, offset=(24, 24), blur=24, opacity=110) -> 
     canvas.alpha_composite(shadow, dest=offset)
     return canvas
 
+
 def _fit_product(fg: Image.Image, bg_size=(1024, 1024), margin=0.10) -> Tuple[Image.Image, Tuple[int, int]]:
     bg_w, bg_h = bg_size
     box_w = int(bg_w * (1 - margin * 2))
     box_h = int(bg_h * (1 - margin * 2))
-
     fg_ratio = fg.width / fg.height
     box_ratio = box_w / box_h
     if fg_ratio > box_ratio:
@@ -652,6 +656,7 @@ def _fit_product(fg: Image.Image, bg_size=(1024, 1024), margin=0.10) -> Tuple[Im
     y = (bg_h - new_h) // 2
     return fg_resized, (x, y)
 
+
 def _vertical_gradient(size: Tuple[int, int], top_rgb: Tuple[int, int, int], bottom_rgb: Tuple[int, int, int]) -> Image.Image:
     w, h = size
     top = np.array(top_rgb, dtype=np.float32)
@@ -662,6 +667,7 @@ def _vertical_gradient(size: Tuple[int, int], top_rgb: Tuple[int, int, int], bot
     a = np.full((h, w, 1), 255, dtype=np.uint8)
     rgba = np.concatenate([grad, a], axis=2)
     return Image.fromarray(rgba, "RGBA")
+
 
 def _apply_vignette(bg: Image.Image, strength: float = 0.35) -> Image.Image:
     w, h = bg.size
@@ -675,11 +681,12 @@ def _apply_vignette(bg: Image.Image, strength: float = 0.35) -> Image.Image:
     dark = Image.new("RGBA", (w, h), (0, 0, 0, 255))
     return Image.composite(dark, bg, mask)
 
+
 def enhance_image(image_path: str, num_outputs: int = 3) -> List[str]:
     out_paths: List[str] = []
     fg = Image.open(image_path).convert("RGBA")
 
-    # Variant 0: white background
+    # Variant 0
     bg0 = Image.new("RGBA", (1024, 1024), (255, 255, 255, 255))
     fg0, pos0 = _fit_product(fg, bg0.size, margin=0.10)
     shadow0 = _add_soft_shadow(fg0, offset=(24, 24), blur=22, opacity=110)
@@ -688,7 +695,7 @@ def enhance_image(image_path: str, num_outputs: int = 3) -> List[str]:
     p0 = image_path.replace(".png", "_enhanced_0.png")
     bg0.save(p0); out_paths.append(p0)
 
-    # Variant 1: gentle vertical gradient
+    # Variant 1
     bg1 = _vertical_gradient(bg0.size, top_rgb=(245, 246, 248), bottom_rgb=(224, 226, 232))
     fg1, pos1 = _fit_product(fg, bg1.size, margin=0.10)
     shadow1 = _add_soft_shadow(fg1, offset=(20, 28), blur=24, opacity=120)
@@ -697,7 +704,7 @@ def enhance_image(image_path: str, num_outputs: int = 3) -> List[str]:
     p1 = image_path.replace(".png", "_enhanced_1.png")
     bg1.save(p1); out_paths.append(p1)
 
-    # Variant 2: brand color + vignette
+    # Variant 2
     brand = (30, 136, 229)
     bg2 = Image.new("RGBA", (1024, 1024), brand + (255,))
     bg2 = _apply_vignette(bg2, strength=0.35)
@@ -723,12 +730,10 @@ def enhance_image(image_path: str, num_outputs: int = 3) -> List[str]:
 def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
+
 def _save_gemini_images(resp, out_root: str, limit: int = 1) -> list[str]:
-    """Extract inline images from a Gemini SDK response and save them as PNG."""
     paths = []
     count = 0
-
-    # Try candidate->content->parts
     for cand in getattr(resp, "candidates", []) or []:
         content = getattr(cand, "content", None)
         if not content:
@@ -744,8 +749,6 @@ def _save_gemini_images(resp, out_root: str, limit: int = 1) -> list[str]:
                 paths.append(p)
                 if count >= limit:
                     return paths
-
-    # Fallback: resp.parts (SDK variants)
     for part in getattr(resp, "parts", []) or []:
         data = getattr(part, "inline_data", None)
         if data and getattr(data, "mime_type", "").startswith("image/"):
@@ -756,12 +759,10 @@ def _save_gemini_images(resp, out_root: str, limit: int = 1) -> list[str]:
             paths.append(p)
             if count >= limit:
                 break
-
     return paths
 
 
 def _save_inline_images_from_json(resp_json: dict, out_root: str, limit: int = 1) -> list[str]:
-    """Extract inline images from REST JSON and save them."""
     paths, count = [], 0
     for cand in (resp_json.get("candidates") or []):
         content = cand.get("content") or {}
@@ -781,14 +782,13 @@ def _save_inline_images_from_json(resp_json: dict, out_root: str, limit: int = 1
 
 
 def _resize_png_alpha_bytes(png_bytes: bytes, max_side: int = 1024) -> bytes:
-    """Downscale RGBA PNG to reduce input tokens; keeps transparency."""
     try:
         im = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
         w, h = im.size
         s = max(w, h)
         if s > max_side:
             scale = max_side / float(s)
-            im = im.resize((int(w*scale), int(h*scale)), Image.LANCZOS)
+            im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
         buf = io.BytesIO()
         im.save(buf, "PNG", optimize=True)
         return buf.getvalue()
@@ -796,66 +796,42 @@ def _resize_png_alpha_bytes(png_bytes: bytes, max_side: int = 1024) -> bytes:
         return png_bytes
 
 
+def _composite_with_mask(orig_jpeg_or_png_bytes: bytes, mask_png_bytes: bytes, tight_crop: bool = True) -> Image.Image:
+    base = Image.open(io.BytesIO(orig_jpeg_or_png_bytes)).convert("RGBA")
+    mask_img = Image.open(io.BytesIO(mask_png_bytes)).convert("L").resize(base.size, Image.LANCZOS)
+    m = np.array(mask_img)
+    _, m_bin = cv2.threshold(m, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    m_bin = cv2.GaussianBlur(m_bin, (0, 0), 1.2)
+    alpha = Image.fromarray(m_bin, mode="L")
+    out = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    out.paste(base, mask=alpha)
+    if tight_crop:
+        out = _tight_crop_rgba(out, pad=12)
+    return out
+
+
 def enhance_image_with_gemini(segmented_png_path: str, num_outputs: int = 3) -> list[str]:
-    """
-    Image enhancement via Gemini.
-
-    - If RESOLVED_GEMINI_IMAGE_MODEL == 'gemini-2.0-flash-preview-image-generation':
-        use REST with generationConfig.responseModalities set to both accepted orders
-        (['TEXT','IMAGE'] then ['IMAGE','TEXT']), saving the first successful IMAGE result.
-    - Else (e.g., gemini-2.5-flash-image), use the SDK path, which returns inline image parts.
-
-    Requires helpers defined elsewhere in this file:
-      _read_png_bytes, _resize_png_alpha_bytes, _b64,
-      _save_inline_images_from_json, _save_gemini_images,
-      and globals: RESOLVED_GEMINI_IMAGE_MODEL, GEMINI_API_KEY,
-      USE_GEMINI_NANO_BANANA, DISABLE_GEMINI, _gemini_image_model().
-    """
     if DISABLE_GEMINI or not USE_GEMINI_NANO_BANANA:
         logger.info("Gemini enhancer disabled by config.")
         return []
-
     n = max(1, min(3, int(num_outputs)))
     raw_png = _read_png_bytes(segmented_png_path)
     png_bytes = _resize_png_alpha_bytes(raw_png, max_side=1024)
-
-    # STRICT product-preservation prompts (replace your prompts list)
     prompts = [
-        (
-            "Use the provided PNG product EXACTLY AS-IS (pixels, colors, shape, edges). "
-            "Do NOT modify, repaint, relight, upscale, or regenerate the product; do not add logos/decals. "
-            "ONLY create a realistic studio BACKGROUND and a soft contact SHADOW, then COMPOSITE the "
-            "unchanged product over it. Final image must keep the product’s original pixels and alpha."
-            "\nStyle: clean e-commerce hero on seamless WHITE cyclorama; subtle softbox falloff; 3:4 framing."
-        ),
-        (
-            "Use the provided PNG product EXACTLY AS-IS (no geometry/texture/hue changes). "
-            "Do NOT regenerate or alter the product; ONLY generate a BACKGROUND scene and shadow, "
-            "then COMPOSITE the original unchanged product. "
-            "\nStyle: warm WOOD tabletop in morning light; gentle DOF blur in the background; no props."
-        ),
-        (
-            "Use the provided PNG product EXACTLY AS-IS (pixel-perfect). "
-            "Do NOT modify color, materials, reflections, or silhouette of the product. "
-            "ONLY create a BACKGROUND and realistic soft shadow and COMPOSITE the original product unchanged. "
-            "\nStyle: vertical GRADIENT background matching brand blue #1E88E5 with subtle vignette; premium look."
-        ),
+        ("Use the provided PNG product EXACTLY AS-IS (pixels, colors, shape, edges). "
+         "Do NOT modify or regenerate the product; ONLY create a realistic studio BACKGROUND and soft SHADOW, "
+         "then COMPOSITE the unchanged product. Style: seamless WHITE cyclorama; subtle softbox falloff."),
+        ("Use the provided PNG product EXACTLY AS-IS. Background only. Style: warm WOOD tabletop, morning light, gentle DOF."),
+        ("Use the provided PNG product EXACTLY AS-IS. Background only. Style: brand blue #1E88E5 gradient with subtle vignette."),
     ][:n]
 
     model_name = RESOLVED_GEMINI_IMAGE_MODEL
     out_paths: list[str] = []
 
-    # --- REST path for 2.0 image-generation model ---
     if model_name == "gemini-2.0-flash-preview-image-generation":
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
         headers = {"Content-Type": "application/json"}
-
-        # Try both valid modality orders (some deployments are strict about order)
-        modality_orders = [
-            ["TEXT", "IMAGE"],
-            ["IMAGE", "TEXT"],
-        ]
-
+        modality_orders = [["TEXT", "IMAGE"], ["IMAGE", "TEXT"]]
         for i, prompt in enumerate(prompts, start=1):
             got_image = False
             for modalities in modality_orders:
@@ -867,10 +843,7 @@ def enhance_image_with_gemini(segmented_png_path: str, num_outputs: int = 3) -> 
                             {"inline_data": {"mime_type": "image/png", "data": _b64(png_bytes)}}
                         ]
                     }],
-                    "generationConfig": {
-                        "temperature": 0.2,
-                        "responseModalities": modalities
-                    }
+                    "generationConfig": {"temperature": 0.2, "responseModalities": modalities}
                 }
                 try:
                     r = requests.post(url, headers=headers, json=body, timeout=60)
@@ -878,47 +851,25 @@ def enhance_image_with_gemini(segmented_png_path: str, num_outputs: int = 3) -> 
                         logger.warning("Gemini image quota (429); aborting further prompts.")
                         break
                     if r.status_code >= 400:
-                        logger.warning(
-                            "Gemini REST call failed (%s) with modalities %s: %s",
-                            r.status_code, modalities, r.text[:300]
-                        )
+                        logger.warning("Gemini REST call failed (%s) %s", r.status_code, r.text[:200])
                         continue
-
                     resp_json = r.json()
                     root = segmented_png_path.rsplit(".", 1)[0] + f"_nb_{i}"
                     imgs = _save_inline_images_from_json(resp_json, root, limit=1)
                     if imgs:
-                        out_paths.extend(imgs)
-                        got_image = True
-                        break  # stop trying other modality orders for this prompt
-                    else:
-                        logger.warning(
-                            "No inline images returned (modalities %s) on prompt %d.",
-                            modalities, i
-                        )
+                        out_paths.extend(imgs); got_image = True; break
                 except Exception as e:
-                    logger.warning(
-                        "Gemini REST enhancement failed (modalities %s) on prompt %d: %s",
-                        modalities, i, e
-                    )
-
+                    logger.warning("Gemini REST enhancement failed: %s", e)
             if not got_image:
-                logger.warning(
-                    "Gemini returned no image for prompt %d after trying both modality orders.",
-                    i
-                )
-
+                logger.warning("No image returned for prompt %d", i)
         return out_paths
-
 
     model = _gemini_image_model()
     for i, prompt in enumerate(prompts, start=1):
         try:
             resp = model.generate_content(
-                [
-                    {"text": prompt + " Output exactly one finished photo."},
-                    {"mime_type": "image/png", "data": png_bytes},
-                ],
+                [{"text": prompt + " Output exactly one finished photo."},
+                 {"mime_type": "image/png", "data": png_bytes}],
                 generation_config={"temperature": 0.2}
             )
             root = segmented_png_path.rsplit(".", 1)[0] + f"_nb_{i}"
@@ -932,10 +883,102 @@ def enhance_image_with_gemini(segmented_png_path: str, num_outputs: int = 3) -> 
             logger.warning("Gemini SDK enhancement failed on prompt %d: %s", i, msg)
             if "429" in msg or "quota" in msg.lower():
                 break
-
     return out_paths
 
 
+def segment_product_image_with_gemini(image_path: str, product_hint: str | None = None) -> tuple[str, bool]:
+    """
+    Gemini-FIRST segmentation.
+    If model is 'gemini-2.0-flash-preview-image-generation', use REST with responseModalities
+    (try IMAGE->TEXT then TEXT->IMAGE) to force an IMAGE (mask). For other models use SDK.
+    Returns (segmented_png_path, used_gemini: bool). Falls back to rembg/YOLO if Gemini fails.
+    """
+    if DISABLE_GEMINI:
+        raise RuntimeError("Gemini disabled by config")
+
+    base_prompt = (
+        "Return a single-image, black-and-white segmentation mask as a PNG. "
+        "White (255) = ONLY the target product. Black (0) = everything else. "
+        "No text, borders, watermarks, or captions—JUST the mask."
+    )
+    if product_hint:
+        base_prompt += f" Target product: {product_hint}. If multiple similar items exist, pick the most prominent."
+
+    raw = _read_image_bytes(image_path)
+    mime = "image/jpeg" if image_path.lower().endswith((".jpg", ".jpeg")) else "image/png"
+    model_name = RESOLVED_GEMINI_IMAGE_MODEL
+
+    # --- REST path for 2.0 preview image-generation (must set responseModalities) ---
+    if model_name == "gemini-2.0-flash-preview-image-generation":
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+        headers = {"Content-Type": "application/json"}
+        modality_orders = [["IMAGE", "TEXT"], ["TEXT", "IMAGE"]]
+
+        for modalities in modality_orders:
+            body = {
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        {"text": base_prompt},
+                        {"inline_data": {"mime_type": mime, "data": _b64(raw)}}
+                    ]
+                }],
+                "generationConfig": {
+                    "temperature": 0.0,
+                    "responseModalities": modalities
+                }
+            }
+            try:
+                r = requests.post(url, headers=headers, json=body, timeout=60)
+                if r.status_code == 429:
+                    logger.warning("Gemini REST segmentation quota (429).")
+                    break
+                if r.status_code >= 400:
+                    logger.warning("Gemini REST segmentation failed (%s): %s", r.status_code, r.text[:300])
+                    continue
+
+                resp_json = r.json()
+                root = image_path.rsplit(".", 1)[0] + "_gmask"
+                masks = _save_inline_images_from_json(resp_json, root, limit=1)
+                if masks:
+                    mask_bytes = _read_png_bytes(masks[0])
+                    rgba = _composite_with_mask(raw, mask_bytes, tight_crop=True)
+                    out_path = image_path.rsplit(".", 1)[0] + "_segmented.png"
+                    rgba.save(out_path)
+                    return out_path, True
+                else:
+                    logger.warning("Gemini REST returned no inline mask with modalities %s", modalities)
+            except Exception as e:
+                logger.warning("Gemini REST segmentation exception (%s) with modalities %s", e, modalities)
+
+        logger.warning("Gemini REST segmentation produced no mask; falling back to rembg/YOLO.")
+        return segment_product_image(image_path, method=os.getenv("SEGMENT_METHOD", "rembg")), False
+
+    # --- SDK path for other image models (e.g., gemini-2.5-flash-image) ---
+    try:
+        model = _gemini_image_model()
+        resp = model.generate_content(
+            [
+                {"text": base_prompt},
+                {"mime_type": mime, "data": raw}
+            ],
+            generation_config={"temperature": 0.0}
+        )
+        root = image_path.rsplit(".", 1)[0] + "_gmask"
+        masks = _save_gemini_images(resp, root, limit=1)
+        if not masks:
+            raise RuntimeError("Gemini SDK did not return an inline image mask")
+        mask_bytes = _read_png_bytes(masks[0])
+        rgba = _composite_with_mask(raw, mask_bytes, tight_crop=True)
+        out_path = image_path.rsplit(".", 1)[0] + "_segmented.png"
+        rgba.save(out_path)
+        return out_path, True
+    except Exception as e:
+        logger.warning("Gemini SDK segmentation failed (%s). Falling back to rembg/YOLO.", e)
+        return segment_product_image(image_path, method=os.getenv("SEGMENT_METHOD", "rembg")), False
+
+
+# ---------- Output ----------
 def save_outputs(best_frame: str, segmented_image: str, enhanced_images: List[str]) -> dict:
     prefix = _unique_prefix()
     dest_best = os.path.join(OUTPUT_DIR, f"{prefix}_best.jpg")
@@ -948,19 +991,95 @@ def save_outputs(best_frame: str, segmented_image: str, enhanced_images: List[st
         "segmented_image": f"/images/{os.path.basename(dest_seg)}",
         "enhanced_images": [],
     }
-
     for i, p in enumerate(enhanced_images):
         dest = os.path.join(OUTPUT_DIR, f"{prefix}_enhanced_{i}.png")
         shutil.copy(p, dest)
         urls["enhanced_images"].append(f"/images/{os.path.basename(dest)}")
-
     return urls
 
 
+# ---------- Multi-product selection ----------
+def identify_products_and_best_frames_with_gemini(candidate_frames: List[str], max_images: int = 12) -> list[dict]:
+    if not candidate_frames:
+        return []
+    if DISABLE_GEMINI:
+        bf, bidx = choose_best_frame_with_gemini(candidate_frames, max_images=min(12, len(candidate_frames)))
+        return [{"product_id": "p1", "name": "Product", "best_frame_path": bf, "best_frame_index": bidx}]
 
+    scored = compute_frame_scores(candidate_frames)
+    scored.sort(key=lambda t: t[2], reverse=True)
+    top = scored[:min(max_images, len(scored))]
+    if not top:
+        bf, bidx = choose_best_frame_with_gemini(candidate_frames, max_images=min(12, len(candidate_frames)))
+        return [{"product_id": "p1", "name": "Product", "best_frame_path": bf, "best_frame_index": bidx}]
+
+    sys = (
+        "You are clustering products across frames from the same YouTube video.\n"
+        "Identify DISTINCT products (SKUs/items) across the images, assign ids 'p1','p2',... and for each, "
+        "choose exactly ONE best frame index (from the provided indices) where the product is largest, centered, "
+        "sharp, and least occluded.\n\n"
+        "Return ONLY JSON:\n"
+        "{ \"products\": [ {\"product_id\":\"p1\",\"name\":\"<short name>\",\"best_index\":<int>}, ... ] }"
+    )
+
+    parts: list = [{"text": sys}]
+    for idx, path, score in top:
+        parts.append({"text": f"Frame idx: {idx}, pre_score: {round(float(score),4)}"})
+        parts.append({"mime_type": "image/jpeg", "data": _make_center_crop_jpeg(path)})
+
+    model = _gemini_model()
+    products: list[dict] = []
+    try:
+        resp = model.generate_content(
+            parts,
+            generation_config={"temperature": 0, "response_mime_type": "application/json"},
+        )
+        data = json.loads((resp.text or "").strip())
+        path_by_idx = {i: pth for i, pth, _ in scored}
+        for p in data.get("products", []):
+            pid = str(p.get("product_id") or "").strip() or None
+            name = str(p.get("name") or "").strip() or "Product"
+            bidx = int(p.get("best_index"))
+            if bidx in path_by_idx:
+                products.append({
+                    "product_id": pid or f"p{len(products)+1}",
+                    "name": name,
+                    "best_frame_path": path_by_idx[bidx],
+                    "best_frame_index": bidx
+                })
+    except Exception as e:
+        logger.warning("Gemini product clustering failed (%s). Falling back to single product.", e)
+
+    if not products:
+        bf, bidx = choose_best_frame_with_gemini(candidate_frames, max_images=min(12, len(candidate_frames)))
+        products = [{"product_id": "p1", "name": "Product", "best_frame_path": bf, "best_frame_index": bidx}]
+
+    # De-dup if same frame chosen for multiple products
+    seen = set()
+    unique = []
+    for p in products:
+        key = p["best_frame_index"]
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(p)
+    return unique
+
+
+# ---------- Endpoint ----------
 @app.post("/process_video")
 async def process_video(data: VideoInput):
-    youtube_url = data.youtube_url.strip()
+    """
+    End-to-end:
+      1) Download (yt-dlp; Shorts normalization; optional cookies)
+      2) Extract frames (dense for scoring)
+      3) Filter to stable/sharp candidates
+      4) Identify products & pick one best frame per product (Gemini)
+      5) SEGMENT (Gemini-FIRST; robust REST for 2.0 preview; fallback rembg/YOLO)
+      6) Enhance (Gemini-first; fallback local)
+      7) Save assets + return URLs + base64 (back-compat mirrors first product)
+    """
+    youtube_url = (data.youtube_url or "").strip()
     interval = data.frame_interval or 3
     num_enhanced = data.num_enhanced or 3
     keep_candidates = data.keep_candidates or 24
@@ -978,7 +1097,6 @@ async def process_video(data: VideoInput):
         logger.info("Video downloaded: %s", video_path)
         temp_dirs.add(os.path.dirname(video_path))
 
-        # 1) Extract dense frames
         frames = extract_frames(video_path, interval=dense_interval)
         if not frames:
             raise HTTPException(status_code=400, detail="No frames extracted from video.")
@@ -986,59 +1104,88 @@ async def process_video(data: VideoInput):
         for f in frames:
             temp_dirs.add(os.path.dirname(f))
 
-        # 2) Filter to high-score candidates
         candidate_frames = filter_stable_sharp_frames(frames, keep=keep_candidates)
         logger.info("Candidates after stability filter: %d", len(candidate_frames))
         if not candidate_frames:
-            candidate_frames = frames  # fallback
+            candidate_frames = frames
 
-        # 3) Best frame via Gemini (tiebreaker) or numeric fallback
-        max_images_for_llm = min(12, len(candidate_frames))
-        best_frame_from_candidates, best_idx_in_original = choose_best_frame_with_gemini(
-            candidate_frames, max_images=max_images_for_llm
+        products = identify_products_and_best_frames_with_gemini(
+            candidate_frames, max_images=min(12, len(candidate_frames))
         )
+        logger.info("Products detected: %d", len(products))
 
-        # map back to original index
+        product_payloads = []
         orig_index_map = {p: i for i, p in enumerate(frames)}
-        best_index_original = orig_index_map.get(best_frame_from_candidates, -1)
-        logger.info("Best frame selected: %s (idx in original: %d)", best_frame_from_candidates, best_index_original)
+        seg_method_env = os.getenv("SEGMENT_METHOD", "rembg").lower()
 
-        # 4) Segment (rembg default; set method="yolov8" via env if desired)
-        seg_method = os.getenv("SEGMENT_METHOD", "rembg").lower()
-        segmented_image = segment_product_image(best_frame_from_candidates, method=seg_method)
-        logger.info("Segmented image: %s", segmented_image)
+        any_gemini_seg_used = False
 
-        # 5) Enhance
-        enhanced_images: List[str] = []
-        if USE_GEMINI_NANO_BANANA and not DISABLE_GEMINI:
-            enhanced_images = enhance_image_with_gemini(segmented_image, num_outputs=num_enhanced)
-            # Fallback to local enhancer if Gemini yields fewer than requested
-            if len(enhanced_images) < (num_enhanced or 3):
-                logger.info("Falling back to local enhancer for missing shots.")
-                needed = (num_enhanced or 3) - len(enhanced_images)
-                enhanced_images += enhance_image(segmented_image, num_outputs=needed)
-        else:
-            enhanced_images = enhance_image(segmented_image, num_outputs=num_enhanced)
+        for pinfo in products:
+            best_frame_from_candidates = pinfo["best_frame_path"]
+            best_index_original = orig_index_map.get(best_frame_from_candidates, -1)
 
-        logger.info("Enhanced images count: %d", len(enhanced_images))
+            # --- SEGMENT: Gemini FIRST ---
+            segmented_image: str | None = None
+            used_gemini = False
+            if not DISABLE_GEMINI:
+                try:
+                    segmented_image, used_gemini = segment_product_image_with_gemini(
+                        best_frame_from_candidates,
+                        product_hint=pinfo.get("name"),
+                    )
+                    any_gemini_seg_used = any_gemini_seg_used or used_gemini
+                except Exception as e:
+                    logger.warning("Gemini segmentation failed for %s (%s). Using fallback.", pinfo.get("product_id"), e)
 
-        # 6) Save URLs
-        urls = save_outputs(best_frame_from_candidates, segmented_image, enhanced_images)
+            if not segmented_image:
+                segmented_image = segment_product_image(best_frame_from_candidates, method=seg_method_env)
 
-        # 7) Return payload
+            logger.info("Segmented image for %s: %s", pinfo.get("product_id"), segmented_image)
+
+            # --- ENHANCE: Gemini (if enabled) then local ---
+            enhanced_images: List[str] = []
+            if USE_GEMINI_NANO_BANANA and not DISABLE_GEMINI:
+                enhanced_images = enhance_image_with_gemini(segmented_image, num_outputs=num_enhanced)
+                if len(enhanced_images) < (num_enhanced or 3):
+                    needed = (num_enhanced or 3) - len(enhanced_images)
+                    enhanced_images += enhance_image(segmented_image, num_outputs=needed)
+            else:
+                enhanced_images = enhance_image(segmented_image, num_outputs=num_enhanced)
+
+            urls = save_outputs(best_frame_from_candidates, segmented_image, enhanced_images)
+
+            product_payloads.append({
+                "product_id": pinfo["product_id"],
+                "name": pinfo.get("name", "Product"),
+                "best_index_original": best_index_original,
+                "best_frame_b64": image_to_base64(best_frame_from_candidates),
+                "segmented_b64": image_to_base64(segmented_image),
+                "enhanced_b64": [image_to_base64(img) for img in enhanced_images],
+                "urls": urls,
+                "gemini_used_for_segmentation": used_gemini,
+            })
+
+        first = product_payloads[0] if product_payloads else None
+
         result = {
-            "best_index_original": best_index_original,
             "frames_extracted": len(frames),
             "candidates_considered": len(candidate_frames),
-            "best_frame": image_to_base64(best_frame_from_candidates),
-            "segmented_image": image_to_base64(segmented_image),
-            "enhanced_images": [image_to_base64(img) for img in enhanced_images],
-            "urls": urls,
+            "products": product_payloads,
+
+            # Back-compat single-product:
+            "best_index_original": first["best_index_original"] if first else -1,
+            "best_frame": first["best_frame_b64"] if first else None,
+            "segmented_image": first["segmented_b64"] if first else None,
+            "enhanced_images": first["enhanced_b64"] if first else [],
+
+            # Meta:
+            "urls": first["urls"] if first else {"best_frame": None, "segmented_image": None, "enhanced_images": []},
             "gemini_model": RESOLVED_GEMINI_MODEL,
             "gemini_image_model": RESOLVED_GEMINI_IMAGE_MODEL,
             "gemini_used_for_selection": not DISABLE_GEMINI,
             "gemini_used_for_enhancement": USE_GEMINI_NANO_BANANA and not DISABLE_GEMINI,
-            "segmentation_method": seg_method,
+            "segmentation_method": ("gemini+fallback" if not DISABLE_GEMINI else seg_method_env),
+            "any_gemini_used_for_segmentation": any_gemini_seg_used,
         }
         return result
 
